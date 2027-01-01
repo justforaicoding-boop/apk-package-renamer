@@ -1,0 +1,5 @@
+-keep class com.RoyalArcade.BombMan.** { *; }
+-keep class com.android.apksig.** { *; }
+-dontwarn com.android.apksig.**
+-dontwarn javax.naming.**
+-dontwarn java.lang.management.**
