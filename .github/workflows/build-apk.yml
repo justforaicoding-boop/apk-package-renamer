@@ -19,19 +19,28 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Generate signing keystore
+      - name: Generate signing key and certificate
         run: |
-          mkdir -p app/src/main/assets
-          keytool -genkeypair \
-            -keystore app/src/main/assets/signer.p12 \
-            -storetype PKCS12 \
-            -storepass android \
-            -keypass android \
-            -alias apksigner \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=ApkRenamer,O=User,C=US"
+          mkdir -p app/src/main/assets app/signing
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/signer_key.pem \
+            -out /tmp/signer_cert.pem \
+            -days 10000 \
+            -subj "/CN=ApkRenamer/O=User/C=US"
+          openssl pkcs8 -topk8 -inform PEM -outform DER -nocrypt \
+            -in /tmp/signer_key.pem \
+            -out app/src/main/assets/signer.pk8
+          openssl x509 -inform PEM -outform DER \
+            -in /tmp/signer_cert.pem \
+            -out app/src/main/assets/signer.x509.der
+          openssl pkcs12 -export \
+            -in /tmp/signer_cert.pem \
+            -inkey /tmp/signer_key.pem \
+            -out app/signing/signer.p12 \
+            -name apksigner \
+            -passout pass:android
+          rm -f /tmp/signer_key.pem /tmp/signer_cert.pem
+          ls -lh app/src/main/assets app/signing
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v3

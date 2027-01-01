@@ -10,10 +10,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.security.KeyStore;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
-import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -46,8 +47,8 @@ final class ApkRenamer {
 
     static final class OutputResult {
         InputType type;
-        File savedFile;
-        List<File> signedApks = new ArrayList<>();
+        File savedFile; // .apk for single, .apks for split bundle
+        List<File> signedApks = new ArrayList<>(); // 1 for single, N for split bundle
     }
 
     static InputPackage loadInputFile(Context ctx, File rawFile, String displayName) throws IOException {
@@ -55,6 +56,7 @@ final class ApkRenamer {
         deleteRecursive(workDir);
         workDir.mkdirs();
 
+        // First try as direct APK
         ManifestEditor.ManifestInfo directInfo = tryInspectApk(rawFile);
         if (directInfo != null) {
             InputPackage pkg = new InputPackage();
@@ -66,6 +68,7 @@ final class ApkRenamer {
             return pkg;
         }
 
+        // Otherwise inspect as ZIP archive containing .apk file(s)
         List<String> apkEntries = new ArrayList<>();
         List<String> previewEntries = new ArrayList<>();
         try (ZipFile zf = new ZipFile(rawFile)) {
@@ -97,6 +100,7 @@ final class ApkRenamer {
                 throw new IOException(msg.toString());
             }
 
+            // Extract nested APKs
             List<File> extracted = new ArrayList<>();
             long total = 0;
             for (int i = 0; i < apkEntries.size(); i++) {
@@ -122,6 +126,7 @@ final class ApkRenamer {
                 return pkg;
             }
 
+            // Multiple APKs: identify base APK (prefer no split attr, or named base.apk)
             File baseApk = null;
             ManifestEditor.ManifestInfo baseInfo = null;
             List<File> splits = new ArrayList<>();
@@ -138,6 +143,7 @@ final class ApkRenamer {
             }
 
             if (baseApk == null) {
+                // Fallback: use first valid APK
                 for (File f : extracted) {
                     ManifestEditor.ManifestInfo fi = tryInspectApk(f);
                     if (fi != null) {
@@ -153,6 +159,7 @@ final class ApkRenamer {
                 throw new IOException("Nested APKs found, but none contained a valid AndroidManifest.xml");
             }
 
+            // Keep only splits that match the base package name
             List<File> matchingSplits = new ArrayList<>();
             for (File sf : splits) {
                 ManifestEditor.ManifestInfo sfi = tryInspectApk(sf);
@@ -245,14 +252,21 @@ final class ApkRenamer {
         deleteRecursive(outDir);
         outDir.mkdirs();
 
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (InputStream is = ctx.getAssets().open("signer.p12")) {
-            ks.load(is, "android".toCharArray());
+        // Load raw DER PKCS#8 key and X.509 certificate (works on all Android versions including Android 9)
+        byte[] pk8Bytes;
+        try (InputStream is = ctx.getAssets().open("signer.pk8")) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] kbuf = new byte[4096];
+            int kn;
+            while ((kn = is.read(kbuf)) != -1) bos.write(kbuf, 0, kn);
+            pk8Bytes = bos.toByteArray();
         }
-        String alias = ks.aliases().nextElement();
-        PrivateKey privateKey = (PrivateKey) ks.getKey(alias, "android".toCharArray());
-        Certificate cert = ks.getCertificate(alias);
-        X509Certificate x509 = (X509Certificate) cert;
+        PrivateKey privateKey = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(pk8Bytes));
+        X509Certificate x509;
+        try (InputStream is = ctx.getAssets().open("signer.x509.der")) {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            x509 = (X509Certificate) cf.generateCertificate(is);
+        }
 
         ApkSigner.SignerConfig signerConfig = new ApkSigner.SignerConfig.Builder(
                 "APK_RENAMER", privateKey, Collections.singletonList(x509)
@@ -268,12 +282,14 @@ final class ApkRenamer {
             result.savedFile = outApk;
             result.signedApks.add(outApk);
         } else {
+            // Base APK
             File outBase = new File(outDir, "base.apk");
             log.append("--- Base APK ---\n");
             renameAndSignOne(ctx, inputPkg.baseApk, outBase, inputPkg.info.packageName,
                     newPkg, newLabel, updateRefs, updateArsc, signerConfig, log);
             result.signedApks.add(outBase);
 
+            // Split APKs
             for (int i = 0; i < inputPkg.splitApks.size(); i++) {
                 File splitIn = inputPkg.splitApks.get(i);
                 ManifestEditor.ManifestInfo sInfo = inspectApk(splitIn);
@@ -287,6 +303,7 @@ final class ApkRenamer {
                 result.signedApks.add(splitOut);
             }
 
+            // Bundle all renamed & signed APKs into a .apks archive
             File bundleOut = new File(outDir, newPkg + ".apks");
             try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(bundleOut))) {
                 for (File f : result.signedApks) {
