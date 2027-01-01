@@ -13,6 +13,57 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Apply v2.3 header patch
+        run: |
+          python3 - <<'PY'
+          p = 'app/src/main/java/com/RoyalArcade/BombMan/MainActivity.java'
+          with open(p, 'r', encoding='utf-8') as f:
+              s = f.read()
+          if 'R.mipmap.ic_launcher' in s:
+              print('Already patched')
+              raise SystemExit(0)
+          old_imp = 'import android.view.View;\nimport android.view.ViewGroup;'
+          new_imp = 'import android.view.View;\nimport android.graphics.Outline;\nimport android.view.ViewGroup;\nimport android.view.ViewOutlineProvider;\nimport android.widget.ImageView;'
+          assert old_imp in s, 'imp not found'
+          s = s.replace(old_imp, new_imp, 1)
+          old_pad = 'hero.setPadding(dp(20), dp(22), dp(20), dp(40));'
+          new_pad = 'hero.setPadding(dp(20), dp(18), dp(20), dp(38));'
+          assert old_pad in s, 'pad not found'
+          s = s.replace(old_pad, new_pad, 1)
+          start = s.index('        TextView badge = new TextView(this);')
+          end = s.index('        return hero;')
+          new_body = (
+              '        ImageView logoView = new ImageView(this);\n'
+              '        logoView.setImageResource(R.mipmap.ic_launcher);\n'
+              '        logoView.setScaleType(ImageView.ScaleType.CENTER_CROP);\n'
+              '        logoView.setOutlineProvider(new ViewOutlineProvider() {\n'
+              '            @Override\n'
+              '            public void getOutline(View view, Outline outline) {\n'
+              '                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));\n'
+              '            }\n'
+              '        });\n'
+              '        logoView.setClipToOutline(true);\n'
+              '        logoView.setForeground(roundRect(Color.TRANSPARENT, 12, Color.parseColor("#6694A3FF"), 1));\n'
+              '        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(46), dp(46));\n'
+              '        logoLp.rightMargin = dp(13);\n'
+              '        topRow.addView(logoView, logoLp);\n\n'
+              '        TextView title = new TextView(this);\n'
+              '        title.setText("APK Renamer");\n'
+              '        title.setTextColor(Color.WHITE);\n'
+              '        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);\n'
+              '        title.setTypeface(Typeface.DEFAULT_BOLD);\n'
+              '        topRow.addView(title);\n\n'
+              '        hero.addView(topRow, matchWrap(0, 0));\n'
+          )
+          s = s[:start] + new_body + s[end:]
+          c_start = s.index('    private TextView makeHeroChip(String text) {')
+          c_end = s.index('    private LinearLayout makeCard() {')
+          s = s[:c_start] + s[c_end:]
+          with open(p, 'w', encoding='utf-8') as f:
+              f.write(s)
+          print('Patched MainActivity.java successfully, len =', len(s))
+          PY
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
