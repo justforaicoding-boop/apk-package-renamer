@@ -9,8 +9,11 @@ import java.util.Map;
 
 /**
  * Targeted binary AndroidManifest.xml (AXML) editor.
- * Rewrites package name, expands shorthand component class names (.MainActivity -> oldPkg.MainActivity),
- * updates provider authorities & custom permissions, and optionally replaces app label.
+ * Supports single APKs and split APKs.
+ * Rewrites package name, expands shorthand component class names,
+ * updates provider authorities, custom permissions, taskAffinity, process,
+ * activity-alias targetActivity, instrumentation targetPackage,
+ * optional custom intent actions/categories, and optional app label.
  */
 final class ManifestEditor {
     private static final int CHUNK_AXML_FILE = 0x0003;
@@ -21,6 +24,8 @@ final class ManifestEditor {
     static final class ManifestInfo {
         String packageName;
         String versionName;
+        String splitName;
+        boolean hasSharedUserId;
     }
 
     static ManifestInfo inspect(byte[] axml) throws IOException {
@@ -28,7 +33,7 @@ final class ManifestEditor {
         ByteBuffer bb = ByteBuffer.wrap(axml).order(ByteOrder.LITTLE_ENDIAN);
         int type = bb.getShort(0) & 0xFFFF;
         if (type != CHUNK_AXML_FILE) {
-            throw new IOException("Invalid AndroidManifest.xml header");
+            throw new IOException("Invalid AndroidManifest.xml header (0x" + Integer.toHexString(type) + ")");
         }
         int headerSize = bb.getShort(2) & 0xFFFF;
         int pos = headerSize;
@@ -44,7 +49,7 @@ final class ManifestEditor {
             } else if (cType == CHUNK_XML_START_ELEMENT && pool != null) {
                 int extPos = pos + 16;
                 int nameIdx = bb.getInt(extPos + 4);
-                String tag = (nameIdx >= 0 && nameIdx < pool.strings.size()) ? pool.strings.get(nameIdx) : "";
+                String tag = getStr(pool, nameIdx);
                 if ("manifest".equals(tag)) {
                     int attrStart = bb.getShort(extPos + 8) & 0xFFFF;
                     int attrSize = bb.getShort(extPos + 10) & 0xFFFF;
@@ -56,10 +61,12 @@ final class ManifestEditor {
                         int aRawIdx = bb.getInt(a + 8);
                         int aDataType = bb.get(a + 15) & 0xFF;
                         int aData = bb.getInt(a + 16);
-                        String aName = (aNameIdx >= 0 && aNameIdx < pool.strings.size()) ? pool.strings.get(aNameIdx) : "";
+                        String aName = getStr(pool, aNameIdx);
                         String val = getStringVal(pool, aRawIdx, aDataType, aData);
                         if ("package".equals(aName)) info.packageName = val;
-                        if ("versionName".equals(aName)) info.versionName = val;
+                        else if ("versionName".equals(aName)) info.versionName = val;
+                        else if ("split".equals(aName)) info.splitName = val;
+                        else if ("sharedUserId".equals(aName) && val != null && !val.isEmpty()) info.hasSharedUserId = true;
                     }
                     break;
                 }
@@ -70,7 +77,7 @@ final class ManifestEditor {
     }
 
     static byte[] rewrite(byte[] axml, String newPkg, String newLabel,
-                          boolean updateAuthoritiesAndPerms, StringBuilder log) throws IOException {
+                          boolean updateRefs, StringBuilder log) throws IOException {
         byte[] work = axml.clone();
         ByteBuffer bb = ByteBuffer.wrap(work).order(ByteOrder.LITTLE_ENDIAN);
         int fileType = bb.getShort(0) & 0xFFFF;
@@ -100,7 +107,6 @@ final class ManifestEditor {
             throw new IOException("No string pool found in AndroidManifest.xml");
         }
 
-        // First find old package name
         ManifestInfo info = inspect(work);
         String oldPkg = info.packageName;
         if (oldPkg == null || oldPkg.isEmpty()) {
@@ -138,64 +144,92 @@ final class ManifestEditor {
                     String aName = getStr(pool, aNameIdx);
                     String val = getStringVal(pool, aRawIdx, aDataType, aData);
 
-                    // 1. manifest package
                     if ("manifest".equals(tag) && "package".equals(aName)) {
-                        int newIdx = getOrAdd(pool, addedCache, newPkg);
-                        setAttrString(bb, a, newIdx);
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, newPkg));
                         changedCount++;
                         continue;
                     }
 
-                    // 2. optional new app label
                     if ("application".equals(tag) && "label".equals(aName) && newLabel != null && !newLabel.isEmpty()) {
-                        int newIdx = getOrAdd(pool, addedCache, newLabel);
-                        setAttrString(bb, a, newIdx);
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, newLabel));
                         changedCount++;
                         continue;
                     }
 
-                    // 3. Expand shorthand component class names BEFORE changing package
                     if (isComponentTag(tag) && "name".equals(aName) && val != null && !val.isEmpty()) {
-                        String expanded = null;
-                        if (val.startsWith(".")) {
-                            expanded = oldPkg + val;
-                        } else if (!val.contains(".")) {
-                            expanded = oldPkg + "." + val;
-                        }
+                        String expanded = expandClassName(oldPkg, val);
                         if (expanded != null) {
-                            int newIdx = getOrAdd(pool, addedCache, expanded);
-                            setAttrString(bb, a, newIdx);
+                            setAttrString(bb, a, getOrAdd(pool, addedCache, expanded));
                             expandedCount++;
                         }
                         continue;
                     }
 
-                    if (!updateAuthoritiesAndPerms || val == null || val.isEmpty()) {
+                    if (val != null && !val.isEmpty() && (
+                            ("activity-alias".equals(tag) && "targetActivity".equals(aName))
+                                    || ("application".equals(tag) && (
+                                    "manageSpaceActivity".equals(aName)
+                                            || "backupAgent".equals(aName)
+                                            || "appComponentFactory".equals(aName))))) {
+                        String expanded = expandClassName(oldPkg, val);
+                        if (expanded != null) {
+                            setAttrString(bb, a, getOrAdd(pool, addedCache, expanded));
+                            expandedCount++;
+                        }
                         continue;
                     }
 
-                    // 4. provider android:authorities (can contain semicolon-separated values)
+                    if (!updateRefs || val == null || val.isEmpty()) {
+                        continue;
+                    }
+
                     if ("provider".equals(tag) && "authorities".equals(aName)) {
                         String replaced = replaceAuthorities(val, oldPkg, newPkg);
                         if (!replaced.equals(val)) {
-                            int newIdx = getOrAdd(pool, addedCache, replaced);
-                            setAttrString(bb, a, newIdx);
+                            setAttrString(bb, a, getOrAdd(pool, addedCache, replaced));
                             changedCount++;
                         }
                         continue;
                     }
 
-                    // 5. custom permissions declared/referenced by this package
+                    if ("instrumentation".equals(tag) && "targetPackage".equals(aName) && val.equals(oldPkg)) {
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, newPkg));
+                        changedCount++;
+                        continue;
+                    }
+
+                    if ("taskAffinity".equals(aName) && (val.equals(oldPkg) || val.startsWith(oldPkg + "."))) {
+                        String replaced = newPkg + val.substring(oldPkg.length());
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, replaced));
+                        changedCount++;
+                        continue;
+                    }
+
+                    if ("process".equals(aName) && (val.equals(oldPkg) || val.startsWith(oldPkg + ":") || val.startsWith(oldPkg + "."))) {
+                        String replaced = newPkg + val.substring(oldPkg.length());
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, replaced));
+                        changedCount++;
+                        continue;
+                    }
+
                     boolean isPermAttr =
-                            (("permission".equals(tag) || "permission-group".equals(tag) || "uses-permission".equals(tag)) && "name".equals(aName))
+                            (("permission".equals(tag) || "permission-group".equals(tag) || "uses-permission".equals(tag)
+                                    || "uses-permission-sdk-23".equals(tag)) && "name".equals(aName))
                                     || "permission".equals(aName)
                                     || "readPermission".equals(aName)
                                     || "writePermission".equals(aName);
 
                     if (isPermAttr && (val.equals(oldPkg) || val.startsWith(oldPkg + "."))) {
                         String replaced = newPkg + val.substring(oldPkg.length());
-                        int newIdx = getOrAdd(pool, addedCache, replaced);
-                        setAttrString(bb, a, newIdx);
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, replaced));
+                        changedCount++;
+                        continue;
+                    }
+
+                    if (("action".equals(tag) || "category".equals(tag)) && "name".equals(aName)
+                            && val.startsWith(oldPkg + ".")) {
+                        String replaced = newPkg + val.substring(oldPkg.length());
+                        setAttrString(bb, a, getOrAdd(pool, addedCache, replaced));
                         changedCount++;
                     }
                 }
@@ -213,9 +247,14 @@ final class ManifestEditor {
         ByteBuffer outBb = ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN);
         outBb.putInt(4, result.length);
 
-        log.append("Manifest: ").append(oldPkg).append(" -> ").append(newPkg)
-                .append(" (").append(changedCount).append(" attrs updated, ")
-                .append(expandedCount).append(" class names expanded)\n");
+        String tagLabel = info.splitName != null ? (" [" + info.splitName + "]") : "";
+        log.append("Manifest").append(tagLabel).append(": ")
+                .append(oldPkg).append(" -> ").append(newPkg)
+                .append(" (").append(changedCount).append(" attrs, ")
+                .append(expandedCount).append(" expanded)\n");
+        if (info.hasSharedUserId) {
+            log.append("WARN: sharedUserId detected; install may fail if another app shares it.\n");
+        }
         return result;
     }
 
@@ -227,6 +266,7 @@ final class ManifestEditor {
         }
         int headerSize = bb.getShort(2) & 0xFFFF;
         int poolOffset = headerSize;
+        if (poolOffset + 8 > arsc.length) return arsc;
         int cType = bb.getShort(poolOffset) & 0xFFFF;
         if (cType != CHUNK_STRING_POOL) {
             return arsc;
@@ -234,14 +274,30 @@ final class ManifestEditor {
         int poolSize = bb.getInt(poolOffset + 4);
         ResStringPool pool = ResStringPool.parse(arsc, poolOffset);
         int replaced = 0;
+        String[] safePrefixes = {
+                oldPkg + ".fileprovider",
+                oldPkg + ".provider",
+                oldPkg + ".androidx-startup",
+                oldPkg + ".firebaseinitprovider",
+                oldPkg + ".workmanager-init",
+                oldPkg + ".contentprovider",
+                oldPkg + ".documents",
+                oldPkg + ".prefs",
+                oldPkg + ".dictpage"
+        };
         for (int i = 0; i < pool.strings.size(); i++) {
             String s = pool.strings.get(i);
             if (s.equals(oldPkg)) {
                 pool.strings.set(i, newPkg);
                 replaced++;
-            } else if (s.startsWith(oldPkg + ".fileprovider") || s.startsWith(oldPkg + ".provider")) {
-                pool.strings.set(i, newPkg + s.substring(oldPkg.length()));
-                replaced++;
+            } else {
+                for (String pref : safePrefixes) {
+                    if (s.startsWith(pref)) {
+                        pool.strings.set(i, newPkg + s.substring(oldPkg.length()));
+                        replaced++;
+                        break;
+                    }
+                }
             }
         }
         if (replaced == 0) {
@@ -255,8 +311,17 @@ final class ManifestEditor {
         byte[] result = out.toByteArray();
         ByteBuffer outBb = ByteBuffer.wrap(result).order(ByteOrder.LITTLE_ENDIAN);
         outBb.putInt(4, result.length);
-        log.append("resources.arsc: replaced ").append(replaced).append(" exact strings\n");
+        log.append("resources.arsc: replaced ").append(replaced).append(" strings\n");
         return result;
+    }
+
+    private static String expandClassName(String oldPkg, String val) {
+        if (val.startsWith(".")) {
+            return oldPkg + val;
+        } else if (!val.contains(".")) {
+            return oldPkg + "." + val;
+        }
+        return null;
     }
 
     private static boolean isComponentTag(String tag) {
